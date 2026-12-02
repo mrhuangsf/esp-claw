@@ -10,7 +10,9 @@
  *
  * The board polls its own GitHub fork's latest release, compares the tag
  * against the running firmware version, and applies the `espclaw-ota.bin`
- * asset with esp_https_ota when a newer version is available.
+ * asset when a newer version is available. The image is downloaded with
+ * esp_http_client + esp_ota_* so HTTP status, byte progress, and the failing
+ * stage are visible through /api/ota/status.
  */
 #pragma once
 
