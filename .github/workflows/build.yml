@@ -46,18 +46,20 @@ jobs:
         run: |
           . $IDF_PATH/export.sh
           BUILD_DIR=$(find application/edge_agent -maxdepth 2 -type d -name 'build*' | sort | head -n1)
-          echo "BUILD_DIR=$BUILD_DIR" >> "$GITHUB_ENV"
           echo "build_dir=$BUILD_DIR"
           test -n "$BUILD_DIR"
           echo "=== flash_args ==="
           cat "$BUILD_DIR/flash_args"
-          esptool.py --chip esp32s3 merge-bin -o /tmp/espclaw-n16r8-full.bin @"$BUILD_DIR/flash_args"
-          # App binary lives at the ota_0 offset (0x20000); fall back to known project name
-          APP_BIN=$(awk '$1=="0x20000"{print $2}' "$BUILD_DIR/flash_args")
-          if [ -z "$APP_BIN" ] || [ ! -f "$BUILD_DIR/$APP_BIN" ]; then
-            APP_BIN="edge_agent.bin"
+          # esptool's @flash_args uses paths relative to the build dir, so run from there
+          # (mirrors .gitlab/ci/merge_bin.py _merge_bin). IDF 5.5 esptool uses merge_bin (underscore).
+          ( cd "$BUILD_DIR" && esptool.py --chip esp32s3 merge_bin -o /tmp/espclaw-n16r8-full.bin @flash_args )
+          # OTA app bin = the app image at the ota_0 offset. Prefer the fixed project name,
+          # fall back to whichever .bin in flash_args isn't a bootloader/partition/data blob.
+          APP_BIN=edge_agent.bin
+          if [ ! -f "$BUILD_DIR/$APP_BIN" ]; then
+            APP_BIN=$(awk '$2 ~ /\.bin$/ && $2 !~ /(bootloader|partition-table|ota_data|system|storage)/ {print $2; exit}' "$BUILD_DIR/flash_args")
           fi
-          echo "APP_BIN=$APP_BIN" >> "$GITHUB_ENV"
+          test -n "$APP_BIN" && test -f "$BUILD_DIR/$APP_BIN"
           cp "$BUILD_DIR/$APP_BIN" /tmp/espclaw-ota.bin
           ls -la /tmp/espclaw-n16r8-full.bin /tmp/espclaw-ota.bin
 
