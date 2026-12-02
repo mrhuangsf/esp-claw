@@ -560,6 +560,150 @@ typedef struct {
     bool  insecure;
 } ota_task_arg_t;
 
+/* Streamed upload state (browser pushes the image to us). Only the HTTP
+ * handler thread touches these; s_lock guards cross-task busy checks. */
+static esp_ota_handle_t s_upload_ota;
+static const esp_partition_t *s_upload_part;
+static bool s_uploading;
+static size_t s_upload_received;
+static uint32_t s_upload_last_commit;
+
+esp_err_t claw_ota_upload_begin(size_t total_len)
+{
+    if (!s_lock) {
+        esp_err_t err = claw_ota_init();
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool busy = (s_task != NULL) || s_uploading;
+    if (!busy) {
+        s_uploading = true; /* reserve before releasing the lock */
+    }
+    xSemaphoreGive(s_lock);
+    if (busy) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    s_upload_part = esp_ota_get_next_update_partition(NULL);
+    if (!s_upload_part) {
+        ESP_LOGE(TAG, "upload: no OTA update partition");
+        ota_reset_progress();
+        strlcpy(s_st.state, "error", sizeof(s_st.state));
+        strlcpy(s_st.stage, "no_partition", sizeof(s_st.stage));
+        strlcpy(s_st.error, "no OTA partition", sizeof(s_st.error));
+        ota_status_commit();
+        s_uploading = false;
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    ota_reset_progress();
+    strlcpy(s_st.state, "uploading", sizeof(s_st.state));
+    strlcpy(s_st.stage, "upload_begin", sizeof(s_st.stage));
+    strlcpy(s_st.current, esp_app_get_description()->version, sizeof(s_st.current));
+    s_st.bytes_total = (int)total_len;
+    s_st.attempt = 0;
+    s_st.max_attempts = 0;
+    s_st.insecure = false;
+    s_st.message[0] = '\0';
+    ota_status_commit();
+
+    esp_err_t err = esp_ota_begin(s_upload_part, OTA_SIZE_UNKNOWN, &s_upload_ota);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "upload: esp_ota_begin failed: %s", esp_err_to_name(err));
+        snprintf(s_st.error, sizeof(s_st.error), "begin: %s", esp_err_to_name(err));
+        strlcpy(s_st.state, "error", sizeof(s_st.state));
+        ota_status_commit();
+        s_uploading = false;
+        return err;
+    }
+
+    s_upload_received = 0;
+    s_upload_last_commit = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    return ESP_OK;
+}
+
+esp_err_t claw_ota_upload_write(const void *data, size_t len)
+{
+    if (!data || len == 0) {
+        return ESP_OK;
+    }
+    if (!s_uploading) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = esp_ota_write(s_upload_ota, data, len);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "upload: esp_ota_write failed: %s", esp_err_to_name(err));
+        snprintf(s_st.error, sizeof(s_st.error), "write: %s", esp_err_to_name(err));
+        strlcpy(s_st.stage, "upload_write", sizeof(s_st.stage));
+        ota_status_commit();
+        return err;
+    }
+
+    s_upload_received += len;
+    uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    if (now - s_upload_last_commit > 500) {
+        s_upload_last_commit = now;
+        strlcpy(s_st.stage, "upload_write", sizeof(s_st.stage));
+        s_st.bytes_downloaded = (int)s_upload_received;
+        ota_status_commit();
+    }
+    return ESP_OK;
+}
+
+esp_err_t claw_ota_upload_end(void)
+{
+    if (!s_uploading) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    strlcpy(s_st.stage, "verify", sizeof(s_st.stage));
+    s_st.bytes_downloaded = (int)s_upload_received;
+    ota_status_commit();
+
+    esp_err_t err = esp_ota_end(s_upload_ota);
+    s_uploading = false;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "upload: esp_ota_end failed: %s", esp_err_to_name(err));
+        snprintf(s_st.error, sizeof(s_st.error), "verify: %s", esp_err_to_name(err));
+        strlcpy(s_st.state, "error", sizeof(s_st.state));
+        ota_status_commit();
+        return err;
+    }
+
+    err = esp_ota_set_boot_partition(s_upload_part);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "upload: set boot partition failed: %s", esp_err_to_name(err));
+        snprintf(s_st.error, sizeof(s_st.error), "set_boot: %s", esp_err_to_name(err));
+        strlcpy(s_st.state, "error", sizeof(s_st.state));
+        ota_status_commit();
+        return err;
+    }
+
+    strlcpy(s_st.state, "updated", sizeof(s_st.state));
+    strlcpy(s_st.stage, "applied", sizeof(s_st.stage));
+    snprintf(s_st.message, sizeof(s_st.message), "restarting");
+    ota_status_commit();
+    return ESP_OK;
+}
+
+void claw_ota_upload_abort(void)
+{
+    if (!s_uploading) {
+        return;
+    }
+    esp_ota_abort(s_upload_ota);
+    s_uploading = false;
+    strlcpy(s_st.state, "error", sizeof(s_st.state));
+    if (!s_st.error[0]) {
+        snprintf(s_st.error, sizeof(s_st.error), "upload aborted");
+    }
+    ota_status_commit();
+}
+
 static void ota_task_finish(void)
 {
     if (s_lock) {
@@ -672,7 +816,7 @@ esp_err_t claw_ota_trigger_check(bool insecure)
         }
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_task != NULL) {
+    if (s_task != NULL || s_uploading) {
         xSemaphoreGive(s_lock);
         return ESP_ERR_INVALID_STATE;
     }
@@ -744,7 +888,7 @@ esp_err_t claw_ota_trigger_apply_url(const char *url, bool insecure)
     }
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_task != NULL) {
+    if (s_task != NULL || s_uploading) {
         xSemaphoreGive(s_lock);
         return ESP_ERR_INVALID_STATE;
     }

@@ -60,6 +60,34 @@ esp_err_t claw_ota_trigger_apply_url(const char *url, bool insecure);
 bool claw_ota_is_checking(void);
 
 /**
+ * @brief Start a streamed OTA upload into the next update partition.
+ *        Use this when the image is pushed to us (e.g. a phone browser file
+ *        upload) instead of downloaded from a URL. Writes are streamed, so the
+ *        image never has to fit in RAM. Call write/end (or abort) afterwards.
+ * @param total_len Declared image size in bytes, or 0 if unknown (progress only).
+ * @return ESP_OK when the OTA partition is ready for writes,
+ *         ESP_ERR_INVALID_STATE if another OTA is already running,
+ *         ESP_ERR_NOT_FOUND if there is no update partition.
+ */
+esp_err_t claw_ota_upload_begin(size_t total_len);
+
+/**
+ * @brief Append a chunk to the in-progress upload. Blocks until written.
+ */
+esp_err_t claw_ota_upload_write(const void *data, size_t len);
+
+/**
+ * @brief Finalize the upload (verify image + select the new boot partition).
+ *        Does not reboot; the caller decides when to restart.
+ */
+esp_err_t claw_ota_upload_end(void);
+
+/**
+ * @brief Abort an in-progress upload and discard the written data.
+ */
+void claw_ota_upload_abort(void);
+
+/**
  * @brief Write the last OTA status as a JSON object into @p buf.
  * @return ESP_OK.
  */
