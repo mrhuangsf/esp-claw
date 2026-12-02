@@ -95,10 +95,13 @@ jobs:
                       print(f"[filter] skip 0x{off:05X} -> {rel_path}")
                       continue
                   new_offsets.append((off, rel_path))
+              # Write address FIRST, filename SECOND. esptool merge_bin
+              # positional args expect "<address> <filename> <address> <filename>".
+              # Later we `tr '\n' ' '` to flatten into that sequence.
               out_lines = []
               for off, rel_path in new_offsets:
-                  out_lines.append(rel_path)
                   out_lines.append(f"0x{off:X}")
+                  out_lines.append(rel_path)
               with open(fa_path, "w", encoding="utf-8") as f:
                   f.write("\n".join(out_lines) + "\n")
               print(f"[filter] wrote {len(new_offsets)} entries to flash_args")
@@ -118,8 +121,8 @@ jobs:
                       print(f"[filter] skip 0x{off:05X} -> {path}")
                       i += 2
                       continue
-                  new_lines.append(path)
                   new_lines.append(offset)
+                  new_lines.append(path)
                   i += 2
               with open(fa_path, "w", encoding="utf-8") as f:
                   f.write("\n".join(new_lines) + "\n")
