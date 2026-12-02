@@ -41,14 +41,18 @@ jobs:
           # Inject the release tag as the firmware version (strip "v" prefix,
           # keep only the leading numeric dotted part). Used by claw_ota for
           # version comparison. Only set on tag pushes (v*).
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            FW_VERSION="$(echo "${GITHUB_REF_NAME#v}" | grep -oE '^[0-9]+(\.[0-9]+)*' | head -1)"
-            if [ -n "$FW_VERSION" ]; then
-              export FW_VERSION
-              echo "FW_VERSION=${FW_VERSION}" >> "$GITHUB_ENV"
-              echo "Building with FW_VERSION=${FW_VERSION}"
-            fi
-          fi
+          # NOTE: steps in container jobs run under POSIX sh, so use `case`
+          # (not the bash-only `[[ ... ]]`, which silently evaluates false).
+          case "${GITHUB_REF}" in
+            refs/tags/v*)
+              FW_VERSION="$(echo "${GITHUB_REF_NAME#v}" | grep -oE '^[0-9]+(\.[0-9]+)*' | head -1)"
+              if [ -n "$FW_VERSION" ]; then
+                export FW_VERSION
+                echo "FW_VERSION=${FW_VERSION}" >> "$GITHUB_ENV"
+                echo "Building with FW_VERSION=${FW_VERSION}"
+              fi
+              ;;
+          esac
           python .gitlab/ci/build_apps.py application/edge_agent \
             -t esp32s3 \
             -r 1 \
