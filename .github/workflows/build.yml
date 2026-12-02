@@ -1,0 +1,76 @@
+name: Build N16R8 Firmware
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v5.5
+    env:
+      IDF_CI_BUILD: "1"
+      BUILD_RECURSIVE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build helpers
+        run: pip install idf_build_apps esp-bmgr-assist
+
+      - name: Show IDF version
+        run: |
+          . $IDF_PATH/export.sh
+          idf.py --version
+          esptool.py version || true
+
+      - name: Build edge_agent for esp32_S3_N16R8
+        run: |
+          . $IDF_PATH/export.sh
+          python .gitlab/ci/build_apps.py application/edge_agent \
+            -t esp32s3 \
+            -r 1 \
+            -vv \
+            --board esp32_S3_N16R8 \
+            --board-path boards/community \
+            --ignore-warnings
+
+      - name: Merge full binary & extract OTA app bin
+        id: bins
+        run: |
+          . $IDF_PATH/export.sh
+          BUILD_DIR=$(find application/edge_agent -maxdepth 2 -type d -name 'build*' | sort | head -n1)
+          echo "BUILD_DIR=$BUILD_DIR" >> "$GITHUB_ENV"
+          echo "build_dir=$BUILD_DIR"
+          test -n "$BUILD_DIR"
+          echo "=== flash_args ==="
+          cat "$BUILD_DIR/flash_args"
+          esptool.py --chip esp32s3 merge-bin -o /tmp/espclaw-n16r8-full.bin @"$BUILD_DIR/flash_args"
+          # App binary lives at the ota_0 offset (0x20000); fall back to known project name
+          APP_BIN=$(awk '$1=="0x20000"{print $2}' "$BUILD_DIR/flash_args")
+          if [ -z "$APP_BIN" ] || [ ! -f "$BUILD_DIR/$APP_BIN" ]; then
+            APP_BIN="edge_agent.bin"
+          fi
+          echo "APP_BIN=$APP_BIN" >> "$GITHUB_ENV"
+          cp "$BUILD_DIR/$APP_BIN" /tmp/espclaw-ota.bin
+          ls -la /tmp/espclaw-n16r8-full.bin /tmp/espclaw-ota.bin
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: espclaw-n16r8-firmware
+          path: |
+            /tmp/espclaw-n16r8-full.bin
+            /tmp/espclaw-ota.bin
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            /tmp/espclaw-n16r8-full.bin
+            /tmp/espclaw-ota.bin
