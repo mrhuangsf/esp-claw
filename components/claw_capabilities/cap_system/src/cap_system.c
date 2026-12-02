@@ -459,8 +459,11 @@ static cJSON *cap_system_build_version_json(void)
         return NULL;
     }
 
-    // ESP-Claw comes from claw_core; Edge Agent comes from ESP-IDF PROJECT_VER embedded in esp_app_desc.
-    cJSON_AddStringToObject(root, "esp_claw", claw_get_version());
+    // Both ESP-Claw and Edge Agent ship as one firmware image; expose the
+    // release version (CI-injected PROJECT_VER) for both so users see a
+    // consistent number. claw_get_version() is a hardcoded framework-API
+    // version (0.1.0) and is not what users care about here.
+    cJSON_AddStringToObject(root, "esp_claw", esp_app_get_description()->version);
     cJSON_AddStringToObject(root, "esp_claw_git", claw_get_git_version());
     cJSON_AddStringToObject(root, "edge_agent", esp_app_get_description()->version);
     cJSON_AddStringToObject(root, "esp_idf", esp_get_idf_version());
