@@ -259,7 +259,9 @@ static esp_err_t ota_perform(const char *url)
     http_cfg.url = url;
     http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
     http_cfg.user_agent = "esp-claw-ota";
-    http_cfg.timeout_ms = 60000;
+    http_cfg.timeout_ms = 120000;
+    http_cfg.buffer_size = 4096;
+    http_cfg.buffer_size_tx = 2048;
     http_cfg.keep_alive_enable = false;
     http_cfg.disable_auto_redirect = false;
 
@@ -308,7 +310,9 @@ static void ota_check_task(void *arg)
 
     err = ota_perform(url);
     if (err != ESP_OK) {
-        ota_set_status("error", NULL, NULL, "firmware download failed");
+        char emsg[96];
+        snprintf(emsg, sizeof(emsg), "download failed: %s", esp_err_to_name(err));
+        ota_set_status("error", NULL, NULL, emsg);
         goto out;
     }
 
@@ -343,6 +347,69 @@ esp_err_t claw_ota_trigger_check(void)
                                 CLAW_OTA_TASK_PRIO, &s_task);
     xSemaphoreGive(s_lock);
     if (ok != pdPASS) {
+        s_task = NULL;
+        ESP_LOGE(TAG, "xTaskCreate failed");
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+/* Apply an OTA image from an explicit URL (e.g. a phone-hosted file), bypassing
+ * the GitHub lookup. Used when the device cannot reach GitHub's download CDN. */
+static void ota_apply_url_task(void *arg)
+{
+    char *url = (char *)arg;
+
+    ESP_LOGI(TAG, "manual OTA from %s", url);
+    ota_set_status("downloading", NULL, NULL, NULL);
+
+    esp_err_t err = ota_perform(url);
+    if (err != ESP_OK) {
+        char emsg[96];
+        snprintf(emsg, sizeof(emsg), "download failed: %s", esp_err_to_name(err));
+        ota_set_status("error", NULL, NULL, emsg);
+    } else {
+        ota_set_status("updated", NULL, NULL, "restarting");
+        vTaskDelay(pdMS_TO_TICKS(2500));
+        esp_restart();
+    }
+
+    free(url);
+    if (s_lock) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_task = NULL;
+        xSemaphoreGive(s_lock);
+    }
+    vTaskDelete(NULL);
+}
+
+esp_err_t claw_ota_trigger_apply_url(const char *url)
+{
+    if (!url || url[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_lock) {
+        esp_err_t err = claw_ota_init();
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_task != NULL) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    char *copy = strdup(url);
+    if (!copy) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    BaseType_t ok = xTaskCreate(ota_apply_url_task, "claw_ota_url", CLAW_OTA_TASK_STACK, copy,
+                                CLAW_OTA_TASK_PRIO, &s_task);
+    xSemaphoreGive(s_lock);
+    if (ok != pdPASS) {
+        free(copy);
         s_task = NULL;
         ESP_LOGE(TAG, "xTaskCreate failed");
         return ESP_FAIL;

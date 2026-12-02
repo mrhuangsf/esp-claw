@@ -13,7 +13,16 @@ static const char *TAG = "http_server_ota";
 
 static esp_err_t ota_check_handler(httpd_req_t *req)
 {
-    esp_err_t err = claw_ota_trigger_check();
+    esp_err_t err;
+    char url[320];
+
+    // ?url=... applies that image directly (e.g. a phone-hosted file); otherwise
+    // look up the latest GitHub release.
+    if (http_server_query_get(req, "url", url, sizeof(url)) == ESP_OK && url[0]) {
+        err = claw_ota_trigger_apply_url(url);
+    } else {
+        err = claw_ota_trigger_check();
+    }
 
     cJSON *root = cJSON_CreateObject();
     if (!root) {

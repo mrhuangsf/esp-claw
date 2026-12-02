@@ -39,6 +39,15 @@ esp_err_t claw_ota_init(void);
 esp_err_t claw_ota_trigger_check(void);
 
 /**
+ * @brief Apply an OTA image from an explicit URL (http or https), bypassing
+ *        the GitHub release lookup. Runs in the background and reboots on
+ *        success. Useful when the device cannot reach GitHub's download CDN.
+ * @return ESP_OK if started, ESP_ERR_INVALID_STATE if busy, ESP_ERR_INVALID_ARG,
+ *         or ESP_FAIL/ESP_ERR_NO_MEM.
+ */
+esp_err_t claw_ota_trigger_apply_url(const char *url);
+
+/**
  * @brief Whether an OTA check is currently running.
  */
 bool claw_ota_is_checking(void);
