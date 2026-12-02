@@ -513,11 +513,101 @@ static esp_err_t config_post_handler(httpd_req_t *req)
     return http_server_send_json_response(req, resp);
 }
 
+/* ── Backup / restore ────────────────────────────────────────────────── */
+
+/* Unmasked dump of every config field. Unlike emit_config() (used by the
+ * WebUI) this deliberately includes secrets so the file can be restored
+ * verbatim after a reflash wipes NVS. LAN-only endpoint, no auth. */
+static esp_err_t config_backup_handler(httpd_req_t *req)
+{
+    http_server_ctx_t *ctx = http_server_ctx();
+    app_config_t *config = calloc(1, sizeof(*config));
+    if (!config) {
+        httpd_resp_send_500(req);
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_err_t err = ctx->services.load_config(config);
+    if (err != ESP_OK) {
+        free(config);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to load config");
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        free(config);
+        httpd_resp_send_500(req);
+        return ESP_ERR_NO_MEM;
+    }
+    for (size_t i = 0; i < CONFIG_FIELD_COUNT; i++) {
+        const config_field_def_t *field = &CONFIG_FIELDS[i];
+        http_server_json_add_string(root, field->name, field_value(config, field));
+    }
+    free(config);
+
+    char *payload = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!payload) {
+        httpd_resp_send_500(req);
+        return ESP_ERR_NO_MEM;
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=espclaw-config-backup.json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store, max-age=0");
+    esp_err_t send_err = httpd_resp_sendstr(req, payload);
+    free(payload);
+    return send_err;
+}
+
+static const char CONFIG_RESTORE_PAGE[] =
+    "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+    "<title>配置备份与恢复</title><style>"
+    "body{font-family:system-ui,sans-serif;max-width:560px;margin:32px auto;padding:0 16px;color:#222}"
+    "h2{font-size:20px}.card{border:1px solid #ddd;border-radius:12px;padding:20px}"
+    "a.dl{display:inline-block;background:#2d7d46;color:#fff;text-decoration:none;"
+    "border-radius:8px;padding:12px 20px;font-size:16px}"
+    "input[type=file]{display:block;margin:16px 0;width:100%}"
+    "button{background:#c0392b;color:#fff;border:0;border-radius:8px;padding:12px 20px;font-size:16px}"
+    "button:disabled{background:#999}.tip{color:#777;font-size:13px;line-height:1.6}"
+    "pre{background:#f6f6f6;border-radius:8px;padding:10px;font-size:12px;white-space:pre-wrap;word-break:break-all}"
+    "hr{border:0;border-top:1px solid #eee;margin:20px 0}"
+    "</style></head><body><h2>配置备份与恢复</h2><div class=\"card\">"
+    "<a class=\"dl\" href=\"/api/config/backup\">下载当前配置</a>"
+    "<p class=\"tip\">备份文件包含 Wi-Fi 密码、LLM 密钥、微信配置等全部设置（未打码），请妥善保管。</p>"
+    "<hr>"
+    "<input type=\"file\" id=\"f\" accept=\".json,application/json\">"
+    "<button type=\"button\" id=\"rs\">从备份恢复</button>"
+    "<p class=\"tip\">恢复会覆盖备份中出现的字段；完成后需要重启设备才会全部生效。</p>"
+    "<pre id=\"out\"></pre></div><script>"
+    "var out=document.getElementById('out');"
+    "document.getElementById('rs').addEventListener('click',async function(){"
+    "var f=document.getElementById('f').files[0];"
+    "if(!f){out.textContent='请先选择备份文件';return;}"
+    "var b=this;b.disabled=true;out.textContent='正在恢复…';"
+    "try{var t=await f.text();"
+    "var r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:t});"
+    "var txt=await r.text();"
+    "out.textContent=(r.ok?'恢复成功，请重启设备生效。\\n':'恢复失败：')+txt;"
+    "}catch(e){out.textContent='恢复失败：'+e;}b.disabled=false;});"
+    "</script></body></html>";
+
+static esp_err_t config_restore_page_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    return httpd_resp_send(req, CONFIG_RESTORE_PAGE, HTTPD_RESP_USE_STRLEN);
+}
+
 esp_err_t http_server_register_config_routes(httpd_handle_t server)
 {
     const httpd_uri_t handlers[] = {
         { .uri = "/api/config", .method = HTTP_GET,  .handler = config_get_handler  },
         { .uri = "/api/config", .method = HTTP_POST, .handler = config_post_handler },
+        // Full (unmasked) backup download + a phone-friendly restore page that
+        // posts the saved file back to /api/config.
+        { .uri = "/api/config/backup",  .method = HTTP_GET, .handler = config_backup_handler },
+        { .uri = "/api/config/restore", .method = HTTP_GET, .handler = config_restore_page_handler },
     };
 
     for (size_t i = 0; i < sizeof(handlers) / sizeof(handlers[0]); ++i) {
