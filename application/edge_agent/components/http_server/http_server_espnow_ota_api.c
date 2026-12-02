@@ -20,7 +20,7 @@
 #include <string.h>
 
 #include "esp_log.h"
-#include "lua_module_espnow.h"
+#include "espnow_c.h"
 
 static const char *TAG = "http_espnow_ota";
 
