@@ -80,6 +80,9 @@
 #if CONFIG_APP_CLAW_LUA_MODULE_JSON
 #include "lua_module_json.h"
 #endif
+#if CONFIG_APP_CLAW_LUA_MODULE_ESPNOW
+#include "lua_module_espnow.h"
+#endif
 #if CONFIG_APP_CLAW_LUA_MODULE_MQTT
 #include "lua_module_mqtt.h"
 #endif
@@ -488,6 +491,14 @@ static esp_err_t app_lua_register_json(const char *fatfs_base_path)
 }
 #endif
 
+#if CONFIG_APP_CLAW_LUA_MODULE_ESPNOW
+static esp_err_t app_lua_register_espnow(const char *fatfs_base_path)
+{
+    (void)fatfs_base_path;
+    return lua_module_espnow_register();
+}
+#endif
+
 #if CONFIG_APP_CLAW_LUA_MODULE_MQTT
 static esp_err_t app_lua_register_mqtt(const char *fatfs_base_path)
 {
@@ -664,6 +675,9 @@ static const app_lua_module_entry_t s_lua_module_entries[] = {
 #if CONFIG_APP_CLAW_LUA_MODULE_ENVIRONMENTAL_SENSOR
     { "environmental_sensor", "Environmental Sensor", app_lua_register_environmental_sensor },
 #endif
+#if CONFIG_APP_CLAW_LUA_MODULE_ESPNOW
+    { "espnow", "ESP-NOW", app_lua_register_espnow },
+#endif
 #if CONFIG_APP_CLAW_LUA_MODULE_EVENT_PUBLISHER
     { "event_publisher", "Event Publisher", app_lua_register_event_publisher },
 #endif
@@ -776,6 +790,9 @@ static const app_lua_module_info_t s_lua_module_infos[] = {
 #endif
 #if CONFIG_APP_CLAW_LUA_MODULE_ENVIRONMENTAL_SENSOR
     { "environmental_sensor", "Environmental Sensor" },
+#endif
+#if CONFIG_APP_CLAW_LUA_MODULE_ESPNOW
+    { "espnow", "ESP-NOW" },
 #endif
 #if CONFIG_APP_CLAW_LUA_MODULE_EVENT_PUBLISHER
     { "event_publisher", "Event Publisher" },

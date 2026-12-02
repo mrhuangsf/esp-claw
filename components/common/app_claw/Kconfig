@@ -349,6 +349,16 @@ menu "App Claw Config"
                 Enable the environmental sensor Lua module and keep app_claw's direct
                 dependency on lua_module_environmental_sensor when Lua capability is enabled.
 
+        config APP_CLAW_LUA_MODULE_ESPNOW
+            bool "Enable ESP-NOW Lua module"
+            default y
+            depends on APP_CLAW_CAP_LUA
+            help
+                Enable the ESP-NOW Lua module for peer-to-peer Wi-Fi messaging.
+                The Wi-Fi driver must already be started before Lua calls
+                espnow.init(); ESP-NOW shares the primary channel of the
+                selected interface (STA or AP).
+
         config APP_CLAW_LUA_MODULE_EVENT_PUBLISHER
             bool "Enable event publisher Lua module"
             default y
