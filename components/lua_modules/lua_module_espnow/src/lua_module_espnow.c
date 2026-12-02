@@ -55,6 +55,7 @@ static atomic_uint s_rx_count;
 static atomic_uint s_tx_ok;
 static atomic_uint s_tx_fail;
 static atomic_uint s_dropped;
+static espnow_recv_observer_t s_recv_observer;
 
 static void lua_espnow_enqueue(const lua_espnow_event_t *event)
 {
@@ -81,6 +82,9 @@ static void lua_espnow_recv_cb(const esp_now_recv_info_t *recv_info, const uint8
     memcpy(event.mac, recv_info->src_addr, LUA_ESPNOW_MAC_LEN);
     memcpy(event.data, data, (size_t)len);
     atomic_fetch_add(&s_rx_count, 1);
+    if (s_recv_observer) {
+        s_recv_observer(recv_info->src_addr, data, len);
+    }
     lua_espnow_enqueue(&event);
 }
 
@@ -645,4 +649,86 @@ esp_err_t lua_module_espnow_register(void)
 {
     esp_err_t err = cap_lua_register_module("espnow", luaopen_espnow);
     return err == ESP_OK ? cap_lua_register_exit_cleanup(lua_espnow_exit_cleanup) : err;
+}
+
+/* ---------------- C-side hooks (for non-Lua consumers) ---------------- */
+
+static bool espnow_parse_mac_text(const char *text, uint8_t mac[LUA_ESPNOW_MAC_LEN])
+{
+    if (!text || !mac) {
+        return false;
+    }
+    size_t digits = 0;
+    int high = -1;
+    for (const char *p = text; *p; p++) {
+        char c = *p;
+        if (c == ':' || c == '-' || c == '.' || c == ' ') {
+            continue;
+        }
+        int nibble;
+        if (c >= '0' && c <= '9') {
+            nibble = c - '0';
+        } else if (c >= 'a' && c <= 'f') {
+            nibble = c - 'a' + 10;
+        } else if (c >= 'A' && c <= 'F') {
+            nibble = c - 'A' + 10;
+        } else {
+            return false;
+        }
+        if (high < 0) {
+            high = nibble;
+        } else {
+            if (digits >= LUA_ESPNOW_MAC_LEN) {
+                return false;
+            }
+            mac[digits++] = (uint8_t)((high << 4) | nibble);
+            high = -1;
+        }
+    }
+    return digits == LUA_ESPNOW_MAC_LEN && high < 0;
+}
+
+void espnow_set_recv_observer(espnow_recv_observer_t cb)
+{
+    s_recv_observer = cb;
+}
+
+esp_err_t espnow_send_raw(const char *mac_str, const char *data, size_t len)
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!mac_str || !data || len == 0 || len > ESP_NOW_MAX_DATA_LEN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t mac[LUA_ESPNOW_MAC_LEN];
+    if (!espnow_parse_mac_text(mac_str, mac)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!esp_now_is_peer_exist(mac)) {
+        esp_now_peer_info_t peer = {0};
+        memcpy(peer.peer_addr, mac, LUA_ESPNOW_MAC_LEN);
+        peer.ifidx = s_ifidx;
+        peer.channel = 0;
+        peer.encrypt = false;
+        esp_err_t err = esp_now_add_peer(&peer);
+        if (err != ESP_OK && err != ESP_ERR_ESPNOW_EXIST) {
+            return err;
+        }
+    }
+    return esp_now_send(mac, (const uint8_t *)data, len);
+}
+
+esp_err_t espnow_fetch_peer(bool restart, uint8_t mac_out[LUA_ESPNOW_MAC_LEN])
+{
+    if (!mac_out) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_now_peer_info_t peer;
+    esp_err_t err = esp_now_fetch_peer(restart, &peer);
+    if (err != ESP_OK) {
+        return err;
+    }
+    memcpy(mac_out, peer.peer_addr, LUA_ESPNOW_MAC_LEN);
+    return ESP_OK;
 }
