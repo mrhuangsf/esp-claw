@@ -129,9 +129,14 @@ jobs:
           echo "=== filtered flash_args ==="
           cat "$BUILD_DIR/flash_args"
 
-          # esptool's @flash_args uses paths relative to the build dir, so run from there
-          # (mirrors .gitlab/ci/merge_bin.py _merge_bin). IDF 5.5 esptool uses merge_bin (underscore).
-          ( cd "$BUILD_DIR" && esptool.py --chip esp32s3 merge_bin -o /tmp/espclaw-n16r8-full.bin @flash_args )
+          # IDF 5.5 esptool merge_bin no longer accepts @flash_args — it requires
+          # positional "<address> <filename> ..." args directly. Read the filtered
+          # flash_args (already stripped of nvs/otadata/phy_init) and expand it.
+          MERGE_ARGS=$(cd "$BUILD_DIR" && cat flash_args | tr '\n' ' ' | sed 's/ *$//')
+          echo "merge_bin args: $MERGE_ARGS"
+          ( cd "$BUILD_DIR" && esptool.py --chip esp32s3 merge_bin \
+              --fill-flash-size 16MB \
+              -o /tmp/espclaw-n16r8-full.bin $MERGE_ARGS )
           # OTA app bin = the app image at the ota_0 offset. Prefer the fixed project name,
           # fall back to whichever .bin in flash_args isn't a bootloader/partition/data blob.
           APP_BIN=edge_agent.bin
