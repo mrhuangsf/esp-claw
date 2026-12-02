@@ -132,3 +132,7 @@ CONFIG_PIX_CVT_YUV_TO_RGB565_SUPPORT=n
 CONFIG_PIX_CVT_YUV_TO_GRAY_SUPPORT=n
 CONFIG_PIX_CVT_YUV_TO_HSV_SUPPORT=n
 CONFIG_PIX_CVT_YUV_TO_YUV_SUPPORT=n
+
+# OTA safety: a freshly flashed image that does not confirm itself is rolled
+# back to the previous slot by the bootloader on the next reset.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

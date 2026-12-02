@@ -14,6 +14,7 @@
 
 #include "cJSON.h"
 #include "esp_app_desc.h"
+#include "esp_app_format.h"
 #include "esp_crt_bundle.h"
 #include "esp_err.h"
 #include "esp_http_client.h"
@@ -622,6 +623,10 @@ esp_err_t claw_ota_upload_begin(size_t total_len)
 
     s_upload_received = 0;
     s_upload_last_commit = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    ESP_LOGI(TAG, "upload target=%s@0x%lx running=%s",
+             s_upload_part->label, (unsigned long)s_upload_part->address,
+             running ? running->label : "?");
     return ESP_OK;
 }
 
@@ -632,6 +637,23 @@ esp_err_t claw_ota_upload_write(const void *data, size_t len)
     }
     if (!s_uploading) {
         return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Sanity-check the image header on the first chunk: a wrong-chip app image
+     * (e.g. an ESP32-C3 build) still passes esp_ota_end's checksum check but
+     * can never boot here, so reject it before it becomes the boot slot. */
+    if (s_upload_received == 0 && len >= 14) {
+        const uint8_t *hdr = (const uint8_t *)data;
+        uint16_t chip_id = (uint16_t)hdr[12] | ((uint16_t)hdr[13] << 8);
+        if (hdr[0] != ESP_IMAGE_HEADER_MAGIC || chip_id != ESP_CHIP_ID_ESP32S3) {
+            ESP_LOGE(TAG, "upload: not an ESP32-S3 app image (magic=0x%02X chip=0x%04X)",
+                     hdr[0], chip_id);
+            snprintf(s_st.error, sizeof(s_st.error),
+                     "not an ESP32-S3 image (magic=0x%02X chip=0x%04X)", hdr[0], chip_id);
+            ota_status_commit();
+            return ESP_ERR_INVALID_ARG;
+        }
+        ESP_LOGI(TAG, "upload image: magic=0x%02X chip=0x%04X", hdr[0], chip_id);
     }
 
     esp_err_t err = esp_ota_write(s_upload_ota, data, len);
@@ -686,6 +708,8 @@ esp_err_t claw_ota_upload_end(void)
     strlcpy(s_st.state, "updated", sizeof(s_st.state));
     strlcpy(s_st.stage, "applied", sizeof(s_st.stage));
     snprintf(s_st.message, sizeof(s_st.message), "restarting");
+    ESP_LOGI(TAG, "upload done: %u bytes written to %s",
+             (unsigned)s_upload_received, s_upload_part->label);
     ota_status_commit();
     return ESP_OK;
 }

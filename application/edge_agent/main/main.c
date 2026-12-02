@@ -21,6 +21,7 @@
 #include "esp_err.h"
 #include "esp_check.h"
 #include "esp_system.h"
+#include "esp_ota_ops.h"
 #include "esp_board_manager_includes.h"
 #include "captive_dns.h"
 #include "cmd_wifi.h"
@@ -482,6 +483,18 @@ void app_main(void)
 
     ESP_ERROR_CHECK(app_claw_set_save_config_callback(main_save_claw_config, NULL));
     ESP_ERROR_CHECK(app_claw_start(s_claw_config, s_hw_registry));
+#if CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    /* A freshly OTA'd image boots as PENDING_VERIFY. Confirm it only after the
+     * full app (Wi-Fi + HTTP server + agent) is up; if this image crashes
+     * before reaching here, the bootloader rolls back on the next reset. */
+    esp_err_t confirm_err = esp_ota_mark_app_valid_cancel_rollback();
+    if (confirm_err != ESP_OK) {
+        ESP_LOGW(TAG, "OTA image confirm skipped: %s", esp_err_to_name(confirm_err));
+    } else {
+        ESP_LOGI(TAG, "OTA image confirmed valid on slot %s",
+                 esp_ota_get_running_partition()->label);
+    }
+#endif
 #if CONFIG_APP_CLAW_CAP_IM_LOCAL
     ESP_ERROR_CHECK(http_server_webim_bind_im());
 #endif
