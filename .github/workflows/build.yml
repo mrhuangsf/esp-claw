@@ -14,12 +14,15 @@ jobs:
     env:
       IDF_CI_BUILD: "1"
       BUILD_RECURSIVE: "1"
+      IDF_PATH: /opt/esp/idf
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install build helpers
-        run: pip install idf_build_apps esp-bmgr-assist
+        run: |
+          . $IDF_PATH/export.sh >/dev/null 2>&1 || true
+          pip install idf_build_apps esp-bmgr-assist
 
       - name: Show IDF version
         run: |
