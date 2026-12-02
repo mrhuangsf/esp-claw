@@ -161,3 +161,29 @@ Returns a table with the following fields.
 Call `espnow.deinit()` when the script no longer needs ESP-NOW. The Lua module
 also unregisters callbacks and deinitialises ESP-NOW when the Lua runtime is
 torn down.
+
+## Resident link service
+
+`/system/scripts/espnow_link.lua` is a ready-made resident service. It waits for
+Wi-Fi, initialises ESP-NOW on STA (AP fallback), broadcasts a
+`claw-hello <mac> up=<s>` heartbeat every 5 seconds, learns every peer that
+announces itself, answers `ping` with `pong`, and publishes router trigger
+events:
+
+| Event key | Payload |
+| --- | --- |
+| `espnow.ready` | `mac` |
+| `espnow.peer_online` | `mac`, `text` |
+| `espnow.peer_offline` | `mac` |
+| `espnow.data` | `mac`, `text` (non-heartbeat payloads only) |
+
+The default router rule `startup_run_espnow_link` starts it asynchronously on
+`app_claw/startup/boot_completed`. To start it by hand:
+
+```lua
+thread.start("/system/scripts/espnow_link.lua", {}, { name = "espnow_link", timeout_ms = 0 })
+```
+
+On an already-provisioned device the DATA `router_rules/router_rules.json` is
+not reseeded, so add the rule once through the router manager capability.
+

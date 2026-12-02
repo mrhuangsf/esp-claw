@@ -1,5 +1,27 @@
 [
   {
+    "id": "startup_run_espnow_link",
+    "description": "Start the resident ESP-NOW link service after boot. It learns peers, answers pings, and publishes espnow.ready / espnow.peer_online / espnow.peer_offline / espnow.data trigger events.",
+    "enabled": true,
+    "consume_on_match": false,
+    "match": {
+      "source_cap": "app_claw",
+      "event_type": "startup",
+      "event_key": "boot_completed",
+      "content_type": "trigger"
+    },
+    "actions": [
+      {
+        "type": "run_script",
+        "input": {
+          "path": "/system/scripts/espnow_link.lua",
+          "async": true,
+          "timeout_ms": 0
+        }
+      }
+    ]
+  },
+  {
     "id": "startup_run_led_strip_dim_white",
     "description": "Set LED strip to low-brightness white once the device finishes booting.",
     "enabled": false,
