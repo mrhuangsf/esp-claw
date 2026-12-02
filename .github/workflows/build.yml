@@ -153,11 +153,12 @@ jobs:
           # update (e.g. enabling OTA rollback) can then be flashed at 0x0
           # without the 16MB image, which erases NVS (Wi-Fi/LLM/WeChat config)
           # and storage.
-          BOOT_BIN=$(find "$BUILD_DIR" -maxdepth 2 -name 'bootloader.bin' | head -n1)
+          BOOT_BIN=$(find "$BUILD_DIR" -maxdepth 3 -name 'bootloader.bin' | head -n1)
           test -n "$BOOT_BIN" && test -f "$BOOT_BIN"
           cp "$BOOT_BIN" /tmp/espclaw-bootloader.bin
-          test -f "$BUILD_DIR/partition-table.bin"
-          cp "$BUILD_DIR/partition-table.bin" /tmp/espclaw-partition-table.bin
+          PT_BIN=$(find "$BUILD_DIR" -maxdepth 3 -name 'partition-table.bin' | head -n1)
+          test -n "$PT_BIN" && test -f "$PT_BIN"
+          cp "$PT_BIN" /tmp/espclaw-partition-table.bin
 
           ls -la /tmp/espclaw-n16r8-full.bin /tmp/espclaw-ota.bin \
                  /tmp/espclaw-bootloader.bin /tmp/espclaw-partition-table.bin
