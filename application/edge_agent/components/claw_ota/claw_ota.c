@@ -17,8 +17,8 @@
 #include "esp_crt_bundle.h"
 #include "esp_err.h"
 #include "esp_http_client.h"
-#include "esp_https_ota.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -35,36 +35,99 @@ static const char *TAG = "claw_ota";
 #define CLAW_OTA_ASSET_NAME "espclaw-ota.bin"
 #define CLAW_OTA_API_URL "https://api.github.com/repos/" CLAW_OTA_OWNER "/" CLAW_OTA_REPO "/releases/latest"
 
-#define CLAW_OTA_STATUS_SIZE 384
-#define CLAW_OTA_TASK_STACK  (8 * 1024)
-#define CLAW_OTA_TASK_PRIO   5
+#define CLAW_OTA_STATUS_SIZE   1024
+#define CLAW_OTA_TASK_STACK    (8 * 1024)
+#define CLAW_OTA_TASK_PRIO     5
+#define CLAW_OTA_MAX_ATTEMPTS  3
+#define CLAW_OTA_RETRY_DELAY_MS 2000
+#define CLAW_OTA_DOWNLOAD_BUDGET_MS (5 * 60 * 1000)
+#define CLAW_OTA_READ_BUF      4096
+
+/* Full OTA status, mirrored into s_status as JSON for /api/ota/status.
+ * Only the OTA task writes s_st; the HTTP handler only reads the committed
+ * JSON snapshot in s_status, so s_st needs no locking of its own. */
+typedef struct {
+    char state[24];
+    char stage[32];
+    char message[128];
+    char current[32];
+    char latest[32];
+    char error[128];
+    int  http_status;
+    int  bytes_downloaded;
+    int  bytes_total;
+    int  attempt;
+    int  max_attempts;
+    bool insecure;
+} claw_ota_status_t;
 
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t s_task;
 static char s_status[CLAW_OTA_STATUS_SIZE];
+static claw_ota_status_t s_st;
 
 /* Accumulated HTTP body for the release metadata request (single task at a time). */
 static char *s_body;
 static size_t s_body_len;
 static size_t s_body_cap;
 
-static void ota_set_status(const char *state, const char *current, const char *latest, const char *message)
+static void ota_status_commit(void)
 {
-    char tmp[CLAW_OTA_STATUS_SIZE];
-    if (message) {
-        snprintf(tmp, sizeof(tmp), "{\"state\":\"%s\",\"message\":\"%s\"}", state, message);
-    } else if (current && latest) {
-        snprintf(tmp, sizeof(tmp), "{\"state\":\"%s\",\"current\":\"%s\",\"latest\":\"%s\"}", state, current, latest);
-    } else {
-        snprintf(tmp, sizeof(tmp), "{\"state\":\"%s\"}", state);
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        return;
+    }
+    cJSON_AddStringToObject(root, "state", s_st.state[0] ? s_st.state : "idle");
+    if (s_st.stage[0]) {
+        cJSON_AddStringToObject(root, "stage", s_st.stage);
+    }
+    if (s_st.current[0]) {
+        cJSON_AddStringToObject(root, "current", s_st.current);
+    }
+    if (s_st.latest[0]) {
+        cJSON_AddStringToObject(root, "latest", s_st.latest);
+    }
+    if (s_st.message[0]) {
+        cJSON_AddStringToObject(root, "message", s_st.message);
+    }
+    if (s_st.error[0]) {
+        cJSON_AddStringToObject(root, "error", s_st.error);
+    }
+    if (s_st.http_status != 0) {
+        cJSON_AddNumberToObject(root, "http_status", s_st.http_status);
+    }
+    if (s_st.bytes_downloaded != 0 || s_st.bytes_total != 0) {
+        cJSON_AddNumberToObject(root, "bytes_downloaded", s_st.bytes_downloaded);
+        cJSON_AddNumberToObject(root, "bytes_total", s_st.bytes_total);
+    }
+    if (s_st.max_attempts != 0) {
+        cJSON_AddNumberToObject(root, "attempt", s_st.attempt);
+        cJSON_AddNumberToObject(root, "max_attempts", s_st.max_attempts);
+    }
+    cJSON_AddBoolToObject(root, "insecure", s_st.insecure);
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!out) {
+        return;
     }
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
-    strlcpy(s_status, tmp, sizeof(s_status));
+    strlcpy(s_status, out, sizeof(s_status));
     if (s_lock) {
         xSemaphoreGive(s_lock);
     }
+    free(out);
+}
+
+static void ota_reset_progress(void)
+{
+    s_st.http_status = 0;
+    s_st.bytes_downloaded = 0;
+    s_st.bytes_total = 0;
+    s_st.error[0] = '\0';
+    s_st.stage[0] = '\0';
 }
 
 esp_err_t claw_ota_init(void)
@@ -74,7 +137,10 @@ esp_err_t claw_ota_init(void)
         if (!s_lock) {
             return ESP_ERR_NO_MEM;
         }
+        memset(&s_st, 0, sizeof(s_st));
+        strlcpy(s_st.state, "idle", sizeof(s_st.state));
         strlcpy(s_status, "{\"state\":\"idle\"}", sizeof(s_status));
+        ota_status_commit();
     }
     return ESP_OK;
 }
@@ -178,22 +244,27 @@ static void ota_body_reset(void)
     s_body_cap = 0;
 }
 
-/* Fetch the latest release JSON from GitHub. On success *out holds a malloc'd body. */
-static esp_err_t ota_fetch_release_json(char **out)
+/* Fetch the latest release JSON from GitHub. On success *out holds a malloc'd body.
+ * Records http_status / error into s_st so /api/ota/status can explain failures. */
+static esp_err_t ota_fetch_release_json(bool insecure, char **out)
 {
     ota_body_reset();
 
     esp_http_client_config_t cfg = {0};
     cfg.url = CLAW_OTA_API_URL;
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
     cfg.user_agent = "esp-claw-ota";
     cfg.timeout_ms = 20000;
     cfg.keep_alive_enable = false;
     cfg.event_handler = ota_http_event;
+    cfg.skip_cert_common_name_check = insecure;
+    if (!insecure) {
+        cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    }
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
         ESP_LOGE(TAG, "esp_http_client_init failed");
+        snprintf(s_st.error, sizeof(s_st.error), "http init failed");
         return ESP_FAIL;
     }
     esp_err_t err = esp_http_client_perform(client);
@@ -201,22 +272,27 @@ static esp_err_t ota_fetch_release_json(char **out)
     if (err == ESP_OK) {
         status = esp_http_client_get_status_code(client);
     }
+    s_st.http_status = status;
     esp_http_client_cleanup(client);
 
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "fetch failed: %s", esp_err_to_name(err));
+        snprintf(s_st.error, sizeof(s_st.error), "fetch: %s", esp_err_to_name(err));
         ota_body_reset();
         return err;
     }
     if (status != 200) {
         ESP_LOGE(TAG, "GitHub API status %d", status);
+        snprintf(s_st.error, sizeof(s_st.error), "GitHub API HTTP %d", status);
         ota_body_reset();
         return ESP_FAIL;
     }
     if (!s_body || s_body_len == 0) {
         ESP_LOGE(TAG, "empty response");
+        snprintf(s_st.error, sizeof(s_st.error), "empty release response");
         return ESP_FAIL;
     }
+    s_st.error[0] = '\0';
     *out = s_body;
     s_body = NULL;
     return ESP_OK;
@@ -253,75 +329,193 @@ static bool ota_parse_release(const char *json, char *tag, size_t tag_sz, char *
     return found;
 }
 
-static esp_err_t ota_perform(const char *url)
+/* Download an OTA image with esp_http_client + esp_ota_* so we can observe the
+ * HTTP status, downloaded byte count, and the exact stage where a failure
+ * occurs. Follows GitHub's 302 redirect to the Azure CDN automatically. */
+static esp_err_t ota_download_image(const char *url, bool insecure)
 {
-    esp_http_client_config_t http_cfg = {0};
-    http_cfg.url = url;
-    http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    http_cfg.user_agent = "esp-claw-ota";
-    http_cfg.timeout_ms = 120000;
-    http_cfg.buffer_size = 4096;
-    http_cfg.buffer_size_tx = 2048;
-    http_cfg.keep_alive_enable = false;
-    http_cfg.disable_auto_redirect = false;
+    s_st.insecure = insecure;
+    s_st.stage[0] = '\0';
+    s_st.http_status = 0;
+    s_st.bytes_downloaded = 0;
+    s_st.bytes_total = 0;
+    s_st.error[0] = '\0';
 
-    esp_https_ota_config_t ota_cfg = {0};
-    ota_cfg.http_config = &http_cfg;
-
-    ESP_LOGI(TAG, "starting OTA download: %s", url);
-    esp_err_t ret = esp_https_ota(&ota_cfg);
-    if (ret == ESP_OK) {
-        ESP_LOGI(TAG, "OTA applied successfully");
-    } else {
-        ESP_LOGE(TAG, "OTA failed: %s", esp_err_to_name(ret));
+    esp_http_client_config_t cfg = {0};
+    cfg.url = url;
+    cfg.user_agent = "esp-claw-ota";
+    cfg.timeout_ms = 120000;
+    cfg.buffer_size = 4096;
+    cfg.buffer_size_tx = 2048;
+    cfg.keep_alive_enable = false;
+    cfg.disable_auto_redirect = false;
+    cfg.skip_cert_common_name_check = insecure;
+    if (!insecure) {
+        cfg.crt_bundle_attach = esp_crt_bundle_attach;
     }
-    return ret;
+
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        ESP_LOGE(TAG, "esp_http_client_init failed");
+        snprintf(s_st.error, sizeof(s_st.error), "http init failed");
+        s_st.stage[0] = '\0';
+        strlcpy(s_st.stage, "http_init", sizeof(s_st.stage));
+        ota_status_commit();
+        return ESP_FAIL;
+    }
+
+    strlcpy(s_st.stage, "http_open", sizeof(s_st.stage));
+    ota_status_commit();
+    esp_err_t err = esp_http_client_open(client, 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "http open failed: %s", esp_err_to_name(err));
+        snprintf(s_st.error, sizeof(s_st.error), "open: %s", esp_err_to_name(err));
+        ota_status_commit();
+        esp_http_client_cleanup(client);
+        return err;
+    }
+
+    strlcpy(s_st.stage, "fetch_headers", sizeof(s_st.stage));
+    int content_len = esp_http_client_fetch_headers(client);
+    s_st.http_status = esp_http_client_get_status_code(client);
+    ota_status_commit();
+    if (s_st.http_status != 200) {
+        ESP_LOGE(TAG, "download HTTP status %d", s_st.http_status);
+        snprintf(s_st.error, sizeof(s_st.error), "HTTP %d", s_st.http_status);
+        ota_status_commit();
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return ESP_FAIL;
+    }
+    if (content_len > 0) {
+        s_st.bytes_total = content_len;
+    }
+
+    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+    if (!part) {
+        ESP_LOGE(TAG, "no OTA update partition");
+        snprintf(s_st.error, sizeof(s_st.error), "no OTA partition");
+        strlcpy(s_st.stage, "no_partition", sizeof(s_st.stage));
+        ota_status_commit();
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return ESP_FAIL;
+    }
+
+    strlcpy(s_st.stage, "ota_begin", sizeof(s_st.stage));
+    ota_status_commit();
+    esp_ota_handle_t ota = 0;
+    err = esp_ota_begin(part, OTA_SIZE_UNKNOWN, &ota);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
+        snprintf(s_st.error, sizeof(s_st.error), "begin: %s", esp_err_to_name(err));
+        ota_status_commit();
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return err;
+    }
+
+    strlcpy(s_st.stage, "download", sizeof(s_st.stage));
+    ota_status_commit();
+
+    char *buf = malloc(CLAW_OTA_READ_BUF);
+    if (!buf) {
+        esp_ota_abort(ota);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return ESP_ERR_NO_MEM;
+    }
+
+    int total_read = 0;
+    bool ok = true;
+    uint32_t t0 = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    uint32_t last_commit = t0;
+    while (1) {
+        int r = esp_http_client_read(client, buf, CLAW_OTA_READ_BUF);
+        if (r < 0) {
+            ESP_LOGE(TAG, "http read error");
+            snprintf(s_st.error, sizeof(s_st.error), "read error");
+            ok = false;
+            break;
+        }
+        if (r > 0) {
+            err = esp_ota_write(ota, buf, r);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "ota write failed: %s", esp_err_to_name(err));
+                snprintf(s_st.error, sizeof(s_st.error), "write: %s", esp_err_to_name(err));
+                ok = false;
+                break;
+            }
+            total_read += r;
+            s_st.bytes_downloaded = total_read;
+            uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+            if (now - last_commit > 1000) {
+                last_commit = now;
+                ota_status_commit();
+            }
+        }
+        if (esp_http_client_is_complete_data_received(client)) {
+            break;
+        }
+        uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+        if (now - t0 > CLAW_OTA_DOWNLOAD_BUDGET_MS) {
+            snprintf(s_st.error, sizeof(s_st.error), "download budget exceeded (%d/%d)",
+                     total_read, s_st.bytes_total);
+            ok = false;
+            break;
+        }
+    }
+    free(buf);
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+
+    if (!ok) {
+        strlcpy(s_st.stage, "download", sizeof(s_st.stage));
+        ota_status_commit();
+        esp_ota_abort(ota);
+        return ESP_FAIL;
+    }
+
+    if (s_st.bytes_total > 0 && total_read != s_st.bytes_total) {
+        ESP_LOGE(TAG, "incomplete download %d/%d", total_read, s_st.bytes_total);
+        snprintf(s_st.error, sizeof(s_st.error), "incomplete %d/%d", total_read, s_st.bytes_total);
+        strlcpy(s_st.stage, "incomplete", sizeof(s_st.stage));
+        ota_status_commit();
+        esp_ota_abort(ota);
+        return ESP_FAIL;
+    }
+
+    strlcpy(s_st.stage, "verify", sizeof(s_st.stage));
+    ota_status_commit();
+    err = esp_ota_end(ota);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_end failed: %s", esp_err_to_name(err));
+        snprintf(s_st.error, sizeof(s_st.error), "verify: %s", esp_err_to_name(err));
+        ota_status_commit();
+        return err;
+    }
+
+    err = esp_ota_set_boot_partition(part);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "set boot partition failed: %s", esp_err_to_name(err));
+        snprintf(s_st.error, sizeof(s_st.error), "set_boot: %s", esp_err_to_name(err));
+        ota_status_commit();
+        return err;
+    }
+
+    strlcpy(s_st.stage, "applied", sizeof(s_st.stage));
+    s_st.bytes_downloaded = total_read;
+    ota_status_commit();
+    return ESP_OK;
 }
 
-static void ota_check_task(void *arg)
+typedef struct {
+    char *url;       /* NULL for the GitHub-lookup path */
+    bool  insecure;
+} ota_task_arg_t;
+
+static void ota_task_finish(void)
 {
-    (void)arg;
-
-    ota_set_status("checking", NULL, NULL, NULL);
-
-    char *json = NULL;
-    esp_err_t err = ota_fetch_release_json(&json);
-    if (err != ESP_OK) {
-        ota_set_status("error", NULL, NULL, "failed to fetch latest release");
-        goto out;
-    }
-
-    char tag[32] = {0};
-    char url[256] = {0};
-    if (!ota_parse_release(json, tag, sizeof(tag), url, sizeof(url))) {
-        ota_set_status("error", NULL, NULL, "release has no espclaw-ota.bin asset");
-        goto out;
-    }
-
-    const char *current = esp_app_get_description()->version;
-    if (ota_version_compare(tag, current) <= 0) {
-        ESP_LOGI(TAG, "already up to date (current=%s latest=%s)", current, tag);
-        ota_set_status("up_to_date", current, tag, NULL);
-        goto out;
-    }
-
-    ESP_LOGI(TAG, "new version available: %s -> %s", current, tag);
-    ota_set_status("downloading", current, tag, NULL);
-
-    err = ota_perform(url);
-    if (err != ESP_OK) {
-        char emsg[96];
-        snprintf(emsg, sizeof(emsg), "download failed: %s", esp_err_to_name(err));
-        ota_set_status("error", NULL, NULL, emsg);
-        goto out;
-    }
-
-    ota_set_status("updated", current, tag, "restarting");
-    vTaskDelay(pdMS_TO_TICKS(2500));
-    esp_restart();
-
-out:
-    free(json);
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_task = NULL;
@@ -330,7 +524,100 @@ out:
     vTaskDelete(NULL);
 }
 
-esp_err_t claw_ota_trigger_check(void)
+/* Run ota_download_image with retry; returns ESP_OK only on a successful apply. */
+static esp_err_t ota_download_with_retry(const char *url, bool insecure)
+{
+    s_st.max_attempts = CLAW_OTA_MAX_ATTEMPTS;
+    for (s_st.attempt = 1; s_st.attempt <= CLAW_OTA_MAX_ATTEMPTS; s_st.attempt++) {
+        strlcpy(s_st.state, "downloading", sizeof(s_st.state));
+        ota_reset_progress();
+        ota_status_commit();
+
+        ESP_LOGI(TAG, "OTA download attempt %d/%d: %s", s_st.attempt, CLAW_OTA_MAX_ATTEMPTS, url);
+        esp_err_t err = ota_download_image(url, insecure);
+        if (err == ESP_OK) {
+            return ESP_OK;
+        }
+        if (s_st.attempt < CLAW_OTA_MAX_ATTEMPTS) {
+            ESP_LOGW(TAG, "attempt %d failed (%s), retrying in %d ms",
+                     s_st.attempt, s_st.error[0] ? s_st.error : esp_err_to_name(err),
+                     CLAW_OTA_RETRY_DELAY_MS);
+            snprintf(s_st.message, sizeof(s_st.message),
+                     "attempt %d failed, retrying", s_st.attempt);
+            ota_status_commit();
+            vTaskDelay(pdMS_TO_TICKS(CLAW_OTA_RETRY_DELAY_MS));
+        }
+    }
+    return ESP_FAIL;
+}
+
+static void ota_check_task(void *arg)
+{
+    ota_task_arg_t *targ = (ota_task_arg_t *)arg;
+    bool insecure = targ ? targ->insecure : false;
+    free(targ);
+
+    strlcpy(s_st.state, "checking", sizeof(s_st.state));
+    ota_reset_progress();
+    s_st.message[0] = '\0';
+    strlcpy(s_st.stage, "fetch_release", sizeof(s_st.stage));
+    ota_status_commit();
+
+    char *json = NULL;
+    esp_err_t err = ota_fetch_release_json(insecure, &json);
+    if (err != ESP_OK) {
+        strlcpy(s_st.state, "error", sizeof(s_st.state));
+        if (!s_st.message[0]) {
+            snprintf(s_st.message, sizeof(s_st.message), "failed to fetch latest release");
+        }
+        ota_status_commit();
+        goto out;
+    }
+
+    char tag[32] = {0};
+    char url[512] = {0};
+    if (!ota_parse_release(json, tag, sizeof(tag), url, sizeof(url))) {
+        strlcpy(s_st.state, "error", sizeof(s_st.state));
+        strlcpy(s_st.stage, "parse", sizeof(s_st.stage));
+        snprintf(s_st.message, sizeof(s_st.message), "release has no %s asset", CLAW_OTA_ASSET_NAME);
+        ota_status_commit();
+        goto out;
+    }
+    strlcpy(s_st.latest, tag, sizeof(s_st.latest));
+
+    const char *current = esp_app_get_description()->version;
+    strlcpy(s_st.current, current, sizeof(s_st.current));
+    if (ota_version_compare(tag, current) <= 0) {
+        ESP_LOGI(TAG, "already up to date (current=%s latest=%s)", current, tag);
+        strlcpy(s_st.state, "up_to_date", sizeof(s_st.state));
+        s_st.stage[0] = '\0';
+        s_st.message[0] = '\0';
+        ota_status_commit();
+        goto out;
+    }
+
+    ESP_LOGI(TAG, "new version available: %s -> %s", current, tag);
+    err = ota_download_with_retry(url, insecure);
+    if (err != ESP_OK) {
+        strlcpy(s_st.state, "error", sizeof(s_st.state));
+        snprintf(s_st.message, sizeof(s_st.message), "download failed after %d attempts",
+                 CLAW_OTA_MAX_ATTEMPTS);
+        ota_status_commit();
+        goto out;
+    }
+
+    strlcpy(s_st.state, "updated", sizeof(s_st.state));
+    snprintf(s_st.message, sizeof(s_st.message), "restarting");
+    ota_status_commit();
+    vTaskDelay(pdMS_TO_TICKS(2500));
+    esp_restart();
+
+out:
+    free(json);
+    ota_task_finish();
+}
+
+esp_err_t claw_ota_trigger_check(bool insecure)
 {
     if (!s_lock) {
         esp_err_t err = claw_ota_init();
@@ -343,10 +630,18 @@ esp_err_t claw_ota_trigger_check(void)
         xSemaphoreGive(s_lock);
         return ESP_ERR_INVALID_STATE;
     }
-    BaseType_t ok = xTaskCreate(ota_check_task, "claw_ota", CLAW_OTA_TASK_STACK, NULL,
+    ota_task_arg_t *arg = calloc(1, sizeof(ota_task_arg_t));
+    if (!arg) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    arg->url = NULL;
+    arg->insecure = insecure;
+    BaseType_t ok = xTaskCreate(ota_check_task, "claw_ota", CLAW_OTA_TASK_STACK, arg,
                                 CLAW_OTA_TASK_PRIO, &s_task);
     xSemaphoreGive(s_lock);
     if (ok != pdPASS) {
+        free(arg);
         s_task = NULL;
         ESP_LOGE(TAG, "xTaskCreate failed");
         return ESP_FAIL;
@@ -354,36 +649,43 @@ esp_err_t claw_ota_trigger_check(void)
     return ESP_OK;
 }
 
-/* Apply an OTA image from an explicit URL (e.g. a phone-hosted file), bypassing
- * the GitHub lookup. Used when the device cannot reach GitHub's download CDN. */
 static void ota_apply_url_task(void *arg)
 {
-    char *url = (char *)arg;
+    ota_task_arg_t *targ = (ota_task_arg_t *)arg;
+    char *url = targ ? targ->url : NULL;
+    bool insecure = targ ? targ->insecure : false;
+    free(targ);
 
-    ESP_LOGI(TAG, "manual OTA from %s", url);
-    ota_set_status("downloading", NULL, NULL, NULL);
+    if (!url) {
+        ota_task_finish();
+        return;
+    }
+    ESP_LOGI(TAG, "manual OTA from %s (insecure=%d)", url, insecure);
 
-    esp_err_t err = ota_perform(url);
+    strlcpy(s_st.state, "downloading", sizeof(s_st.state));
+    ota_reset_progress();
+    s_st.message[0] = '\0';
+    ota_status_commit();
+
+    esp_err_t err = ota_download_with_retry(url, insecure);
     if (err != ESP_OK) {
-        char emsg[96];
-        snprintf(emsg, sizeof(emsg), "download failed: %s", esp_err_to_name(err));
-        ota_set_status("error", NULL, NULL, emsg);
+        strlcpy(s_st.state, "error", sizeof(s_st.state));
+        snprintf(s_st.message, sizeof(s_st.message), "download failed after %d attempts",
+                 CLAW_OTA_MAX_ATTEMPTS);
+        ota_status_commit();
     } else {
-        ota_set_status("updated", NULL, NULL, "restarting");
+        strlcpy(s_st.state, "updated", sizeof(s_st.state));
+        snprintf(s_st.message, sizeof(s_st.message), "restarting");
+        ota_status_commit();
         vTaskDelay(pdMS_TO_TICKS(2500));
         esp_restart();
     }
 
     free(url);
-    if (s_lock) {
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        s_task = NULL;
-        xSemaphoreGive(s_lock);
-    }
-    vTaskDelete(NULL);
+    ota_task_finish();
 }
 
-esp_err_t claw_ota_trigger_apply_url(const char *url)
+esp_err_t claw_ota_trigger_apply_url(const char *url, bool insecure)
 {
     if (!url || url[0] == '\0') {
         return ESP_ERR_INVALID_ARG;
@@ -400,16 +702,24 @@ esp_err_t claw_ota_trigger_apply_url(const char *url)
         xSemaphoreGive(s_lock);
         return ESP_ERR_INVALID_STATE;
     }
-    char *copy = strdup(url);
-    if (!copy) {
+    ota_task_arg_t *arg = calloc(1, sizeof(ota_task_arg_t));
+    if (!arg) {
         xSemaphoreGive(s_lock);
         return ESP_ERR_NO_MEM;
     }
-    BaseType_t ok = xTaskCreate(ota_apply_url_task, "claw_ota_url", CLAW_OTA_TASK_STACK, copy,
+    arg->url = strdup(url);
+    arg->insecure = insecure;
+    if (!arg->url) {
+        free(arg);
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    BaseType_t ok = xTaskCreate(ota_apply_url_task, "claw_ota_url", CLAW_OTA_TASK_STACK, arg,
                                 CLAW_OTA_TASK_PRIO, &s_task);
     xSemaphoreGive(s_lock);
     if (ok != pdPASS) {
-        free(copy);
+        free(arg->url);
+        free(arg);
         s_task = NULL;
         ESP_LOGE(TAG, "xTaskCreate failed");
         return ESP_FAIL;

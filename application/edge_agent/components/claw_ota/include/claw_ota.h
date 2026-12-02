@@ -33,19 +33,24 @@ esp_err_t claw_ota_init(void);
 /**
  * @brief Trigger a background OTA check (and update if newer).
  *        Non-blocking — the HTTP request + flash write run in a task.
+ * @param insecure When true, TLS certificate verification is skipped for both
+ *        the GitHub API lookup and the image download (escape hatch for flaky
+ *        certificate chains). Default false.
  * @return ESP_OK if a check was started, ESP_ERR_INVALID_STATE if a check is
  *         already running, ESP_FAIL if the task could not be created.
  */
-esp_err_t claw_ota_trigger_check(void);
+esp_err_t claw_ota_trigger_check(bool insecure);
 
 /**
  * @brief Apply an OTA image from an explicit URL (http or https), bypassing
  *        the GitHub release lookup. Runs in the background and reboots on
  *        success. Useful when the device cannot reach GitHub's download CDN.
+ * @param url Absolute http/https URL of the OTA partition image.
+ * @param insecure When true, TLS certificate verification is skipped.
  * @return ESP_OK if started, ESP_ERR_INVALID_STATE if busy, ESP_ERR_INVALID_ARG,
  *         or ESP_FAIL/ESP_ERR_NO_MEM.
  */
-esp_err_t claw_ota_trigger_apply_url(const char *url);
+esp_err_t claw_ota_trigger_apply_url(const char *url, bool insecure);
 
 /**
  * @brief Whether an OTA check is currently running.
