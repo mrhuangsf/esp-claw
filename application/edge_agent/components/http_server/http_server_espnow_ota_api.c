@@ -20,7 +20,6 @@
 #include <string.h>
 
 #include "esp_log.h"
-#include "esp_now.h"
 #include "lua_module_espnow.h"
 
 static const char *TAG = "http_espnow_ota";
@@ -29,7 +28,10 @@ static const char *TAG = "http_espnow_ota";
 #define ESPNOW_OTA_MAC_LEN       18
 #define ESPNOW_OTA_STATE_LEN     16
 #define ESPNOW_OTA_MSG_LEN       96
-#define ESPNOW_OTA_CMD_MAX       256   /* must stay <= ESP_NOW_MAX_DATA_LEN (250) */
+#define ESPNOW_OTA_CMD_MAX       256   /* must stay <= ESPNOW_OTA_MAX_PAYLOAD */
+/* ESP-NOW max user payload; esp_now.h defines ESPNOW_OTA_MAX_PAYLOAD == 250.
+ * We hard-code it here to avoid pulling esp_wifi/esp_now.h into this component. */
+#define ESPNOW_OTA_MAX_PAYLOAD   250
 
 typedef struct {
     bool used;
@@ -118,7 +120,7 @@ static void set_state(const char *mac, const char *state, int progress, const ch
 
 static void espnow_ota_observer(const uint8_t *mac, const uint8_t *data, int len)
 {
-    if (!mac || !data || len < 3 || len > ESP_NOW_MAX_DATA_LEN) {
+    if (!mac || !data || len < 3 || len > ESPNOW_OTA_MAX_PAYLOAD) {
         return;
     }
     if (memcmp(data, "ota", 3) != 0) {
@@ -206,7 +208,7 @@ static esp_err_t espnow_ota_dispatch_handler(httpd_req_t *req)
         return espnow_ota_send_error(req, "400 Bad Request",
                                      "missing one of: url, tag, latest");
     }
-    if (cmd_len > ESP_NOW_MAX_DATA_LEN) {
+    if (cmd_len > ESPNOW_OTA_MAX_PAYLOAD) {
         return espnow_ota_send_error(req, "413 Payload Too Large", "command too long");
     }
 
