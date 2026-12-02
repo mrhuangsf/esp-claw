@@ -49,6 +49,9 @@ esp_err_t http_server_register_ota_routes(httpd_handle_t server)
 
     const httpd_uri_t handlers[] = {
         { .uri = "/api/ota/check", .method = HTTP_POST, .handler = ota_check_handler },
+        // GET alias so the update can be triggered from a phone browser address
+        // bar (address-bar navigation can only issue GET).
+        { .uri = "/api/ota/check", .method = HTTP_GET, .handler = ota_check_handler },
         { .uri = "/api/ota/status", .method = HTTP_GET, .handler = ota_status_handler },
     };
 
