@@ -43,7 +43,7 @@ endif()
 
 if(CONFIG_APP_CLAW_LUA_MODULE_ESPNOW)
     list(APPEND http_server_srcs "http_server_espnow_ota_api.c")
-    list(APPEND http_server_requires lua_module_espnow)
+    list(APPEND http_server_requires lua_module_espnow esp_wifi)
 endif()
 
 idf_component_register(
