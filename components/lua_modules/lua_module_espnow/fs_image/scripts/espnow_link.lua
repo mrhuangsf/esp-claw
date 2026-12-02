@@ -32,8 +32,11 @@ local REPLY_PING = cfg.reply_ping ~= false
 
 local peers = {}
 local my_mac = nil
+local my_ifidx = nil
+local my_channel = nil
 local started_at = os.time()
 local last_hello = 0
+local heartbeat_count = 0
 
 local function log(fmt, ...)
     print("[espnow_link] " .. string.format(fmt, ...))
@@ -85,12 +88,26 @@ local function on_recv(mac, data)
     end
 end
 
+local HEARTBEAT_TICK_EVERY = cfg.heartbeat_tick_every or 6  -- ~30s default (heartbeat 5s * 6)
+
 local function heartbeat()
     if not my_mac then
         return
     end
     local up = os.time() - started_at
-    espnow.send(BROADCAST, string.format("%s %s up=%d", HELLO_PREFIX, my_mac, up))
+    local ok, err = espnow.send(BROADCAST, string.format("%s %s up=%d", HELLO_PREFIX, my_mac, up))
+    heartbeat_count = heartbeat_count + 1
+    if not ok then
+        log("heartbeat send failed: %s", tostring(err))
+    elseif heartbeat_count % HEARTBEAT_TICK_EVERY == 0 then
+        local peer_list = {}
+        for mac, peer in pairs(peers) do
+            table.insert(peer_list, string.format("%s=%s", mac, peer.online and "up" or "down"))
+        end
+        log("tick #%d up=%ds ifidx=%s ch=%d peers[%d]={%s}",
+            heartbeat_count, up, tostring(my_ifidx),
+            tonumber(my_channel) or 0, #peer_list, table.concat(peer_list, " "))
+    end
 end
 
 local function expire_peers()
@@ -106,8 +123,13 @@ end
 
 local function try_init()
     local ok, err = espnow.init({ ifidx = "sta" })
-    if not ok then
+    if ok then
+        my_ifidx = "sta"
+    else
         ok, err = espnow.init({ ifidx = "ap" })
+        if ok then
+            my_ifidx = "ap"
+        end
     end
     if not ok then
         return false, err
@@ -117,10 +139,12 @@ local function try_init()
         espnow.deinit()
         return false, "failed to read MAC"
     end
+    my_channel = espnow.channel()
     espnow.add_peer(BROADCAST)
     espnow.on_recv(on_recv)
-    log("started mac=%s hello=%s", my_mac, HELLO_PREFIX)
-    publish("espnow.ready", { mac = my_mac })
+    log("started mac=%s ifidx=%s ch=%d hello=%s",
+        my_mac, tostring(my_ifidx), tonumber(my_channel) or 0, HELLO_PREFIX)
+    publish("espnow.ready", { mac = my_mac, ifidx = my_ifidx, channel = my_channel })
     return true
 end
 
