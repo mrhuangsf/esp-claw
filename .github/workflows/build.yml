@@ -148,7 +148,19 @@ jobs:
           fi
           test -n "$APP_BIN" && test -f "$BUILD_DIR/$APP_BIN"
           cp "$BUILD_DIR/$APP_BIN" /tmp/espclaw-ota.bin
-          ls -la /tmp/espclaw-n16r8-full.bin /tmp/espclaw-ota.bin
+
+          # Separate bootloader / partition-table assets. A bootloader-only
+          # update (e.g. enabling OTA rollback) can then be flashed at 0x0
+          # without the 16MB image, which erases NVS (Wi-Fi/LLM/WeChat config)
+          # and storage.
+          BOOT_BIN=$(find "$BUILD_DIR" -maxdepth 2 -name 'bootloader.bin' | head -n1)
+          test -n "$BOOT_BIN" && test -f "$BOOT_BIN"
+          cp "$BOOT_BIN" /tmp/espclaw-bootloader.bin
+          test -f "$BUILD_DIR/partition-table.bin"
+          cp "$BUILD_DIR/partition-table.bin" /tmp/espclaw-partition-table.bin
+
+          ls -la /tmp/espclaw-n16r8-full.bin /tmp/espclaw-ota.bin \
+                 /tmp/espclaw-bootloader.bin /tmp/espclaw-partition-table.bin
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -157,6 +169,8 @@ jobs:
           path: |
             /tmp/espclaw-n16r8-full.bin
             /tmp/espclaw-ota.bin
+            /tmp/espclaw-bootloader.bin
+            /tmp/espclaw-partition-table.bin
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -166,3 +180,5 @@ jobs:
           files: |
             /tmp/espclaw-n16r8-full.bin
             /tmp/espclaw-ota.bin
+            /tmp/espclaw-bootloader.bin
+            /tmp/espclaw-partition-table.bin
