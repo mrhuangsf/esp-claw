@@ -23,6 +23,7 @@ set(http_server_srcs
     "http_server_wechat_api.c"
     "http_server_webim_api.c"
     "http_server_webim_sessions.c"
+    "http_server_ota_api.c"
     "http_server_json.c"
     "http_server_utils.c"
 )
@@ -30,6 +31,7 @@ set(http_server_srcs
 set(http_server_requires
     app_config
     app_claw
+    claw_ota
     esp_http_server
     heap
 )

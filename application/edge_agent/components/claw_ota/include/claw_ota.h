@@ -1,0 +1,54 @@
+/*
+ * SPDX-FileCopyrightText: 2026 mrhuangsf
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/**
+ * @file claw_ota.h
+ * @brief Over-the-air firmware update for ESP-Claw (phone-triggered via HTTP).
+ *
+ * The board polls its own GitHub fork's latest release, compares the tag
+ * against the running firmware version, and applies the `espclaw-ota.bin`
+ * asset with esp_https_ota when a newer version is available.
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * @brief Initialize the OTA module (mutex + status buffer).
+ *        Idempotent; safe to call once at boot.
+ * @return ESP_OK on success.
+ */
+esp_err_t claw_ota_init(void);
+
+/**
+ * @brief Trigger a background OTA check (and update if newer).
+ *        Non-blocking — the HTTP request + flash write run in a task.
+ * @return ESP_OK if a check was started, ESP_ERR_INVALID_STATE if a check is
+ *         already running, ESP_FAIL if the task could not be created.
+ */
+esp_err_t claw_ota_trigger_check(void);
+
+/**
+ * @brief Whether an OTA check is currently running.
+ */
+bool claw_ota_is_checking(void);
+
+/**
+ * @brief Write the last OTA status as a JSON object into @p buf.
+ * @return ESP_OK.
+ */
+esp_err_t claw_ota_get_status_json(char *buf, size_t buf_size);
+
+#ifdef __cplusplus
+}
+#endif

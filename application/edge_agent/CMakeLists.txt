@@ -4,7 +4,16 @@ include("${CMAKE_SOURCE_DIR}/tools/cmake/esp_idf_patch.cmake")
 include("${CMAKE_SOURCE_DIR}/tools/cmake/flash_partition_defaults.cmake")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-project(edge_agent VERSION 0.1.0)
+
+# Version is injected from the release tag (CI sets FW_VERSION, e.g. "0.3.0"
+# from tag "v0.3.0"). It ends up in esp_app_get_description()->version, which
+# claw_ota compares against the latest GitHub release tag. Defaults to 0.1.0
+# for local / untagged builds.
+if(DEFINED ENV{FW_VERSION} AND NOT "$ENV{FW_VERSION}" STREQUAL "")
+    project(edge_agent VERSION $ENV{FW_VERSION})
+else()
+    project(edge_agent VERSION 0.1.0)
+endif()
 
 set(EDGE_AGENT_FATFS_IMAGE_ROOT "${CMAKE_SOURCE_DIR}/fatfs_image")
 set(EDGE_AGENT_FATFS_SOURCE_ROOT "${EDGE_AGENT_FATFS_IMAGE_ROOT}/storage")
