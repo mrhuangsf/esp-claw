@@ -42,6 +42,7 @@ static const char *TAG = "claw_ota";
 #define CLAW_OTA_RETRY_DELAY_MS 2000
 #define CLAW_OTA_DOWNLOAD_BUDGET_MS (5 * 60 * 1000)
 #define CLAW_OTA_READ_BUF      4096
+#define OTA_MAX_REDIRECTS      5
 
 /* Full OTA status, mirrored into s_status as JSON for /api/ota/status.
  * Only the OTA task writes s_st; the HTTP handler only reads the committed
@@ -364,22 +365,72 @@ static esp_err_t ota_download_image(const char *url, bool insecure)
         return ESP_FAIL;
     }
 
-    strlcpy(s_st.stage, "http_open", sizeof(s_st.stage));
-    ota_status_commit();
-    esp_err_t err = esp_http_client_open(client, 0);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "http open failed: %s", esp_err_to_name(err));
-        snprintf(s_st.error, sizeof(s_st.error), "open: %s", esp_err_to_name(err));
-        ota_status_commit();
-        esp_http_client_cleanup(client);
-        return err;
-    }
+    /* open + fetch_headers with manual 30x redirect following.
+     * esp_http_client's built-in auto-redirect (esp_http_check_response)
+     * only fires inside esp_http_client_perform(); it is never called when we
+     * use the open() + fetch_headers() stepwise path, so GitHub's 302 to S3
+     * was passed through verbatim. */
+    int64_t content_len = 0;
+    int redirect_count = 0;
+    esp_err_t err = ESP_OK;
 
-    strlcpy(s_st.stage, "fetch_headers", sizeof(s_st.stage));
-    int content_len = esp_http_client_fetch_headers(client);
-    s_st.http_status = esp_http_client_get_status_code(client);
-    ota_status_commit();
-    if (s_st.http_status != 200) {
+    while (1) {
+        strlcpy(s_st.stage, "http_open", sizeof(s_st.stage));
+        ota_status_commit();
+        err = esp_http_client_open(client, 0);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "http open failed: %s", esp_err_to_name(err));
+            snprintf(s_st.error, sizeof(s_st.error), "open: %s", esp_err_to_name(err));
+            ota_status_commit();
+            esp_http_client_cleanup(client);
+            return err;
+        }
+
+        strlcpy(s_st.stage, "fetch_headers", sizeof(s_st.stage));
+        content_len = esp_http_client_fetch_headers(client);
+        s_st.http_status = esp_http_client_get_status_code(client);
+        ota_status_commit();
+
+        /* Success — break out and proceed to OTA write loop. */
+        if (s_st.http_status >= 200 && s_st.http_status < 300) {
+            break;
+        }
+
+        /* 3xx redirect — follow it manually. */
+        if (s_st.http_status >= 300 && s_st.http_status < 400) {
+            if (redirect_count >= OTA_MAX_REDIRECTS) {
+                ESP_LOGE(TAG, "too many redirects (%d)", redirect_count);
+                snprintf(s_st.error, sizeof(s_st.error), "too many redirects (%d)", redirect_count);
+                ota_status_commit();
+                esp_http_client_close(client);
+                esp_http_client_cleanup(client);
+                return ESP_ERR_HTTP_MAX_REDIRECT;
+            }
+            char *location = NULL;
+            esp_err_t hdr_err = esp_http_client_get_header(client, "Location", &location);
+            esp_http_client_close(client);  // close current connection before re-using handle
+            if (hdr_err != ESP_OK || location == NULL) {
+                ESP_LOGE(TAG, "HTTP %d but no Location header", s_st.http_status);
+                snprintf(s_st.error, sizeof(s_st.error), "HTTP %d no Location", s_st.http_status);
+                ota_status_commit();
+                esp_http_client_cleanup(client);
+                return ESP_FAIL;
+            }
+            ESP_LOGI(TAG, "redirect #%d (%d) → %s", redirect_count + 1, s_st.http_status, location);
+            err = esp_http_client_set_url(client, location);
+            free(location);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "set redirect url failed: %s", esp_err_to_name(err));
+                snprintf(s_st.error, sizeof(s_st.error), "redirect url: %s", esp_err_to_name(err));
+                ota_status_commit();
+                esp_http_client_cleanup(client);
+                return err;
+            }
+            redirect_count++;
+            continue;
+        }
+
+        /* Non-success non-redirect — surface directly. */
         ESP_LOGE(TAG, "download HTTP status %d", s_st.http_status);
         snprintf(s_st.error, sizeof(s_st.error), "HTTP %d", s_st.http_status);
         ota_status_commit();
