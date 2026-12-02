@@ -16,6 +16,8 @@
         "input": {
           "path": "/system/scripts/espnow_link.lua",
           "async": true,
+          "name": "espnow_link",
+          "replace": true,
           "timeout_ms": 0
         }
       }
