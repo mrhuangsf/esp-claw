@@ -68,8 +68,67 @@ jobs:
           BUILD_DIR=$(find application/edge_agent -maxdepth 2 -type d -name 'build*' | sort | head -n1)
           echo "build_dir=$BUILD_DIR"
           test -n "$BUILD_DIR"
-          echo "=== flash_args ==="
+
+          # --- Filter flash_args to exclude factory/persistent partitions ---
+          # phy_init (0x12000, 0x1000) holds per-device RF calibration; overwriting it
+          # causes Guru Meditation panic at Wi-Fi init. nvs (0xA000, 0x6000) stores
+          # user credentials; otadata (0x10000, 0x2000) holds OTA boot markers.
+          # All three must survive a full.bin flash so OTA/Wi-Fi keep working.
+          python3 - "$BUILD_DIR" <<'PYEOF'
+          import json, sys, os
+          build_dir = sys.argv[1]
+          fa_path = os.path.join(build_dir, "flash_args")
+          fj_path = os.path.join(build_dir, "flasher_args.json")
+
+          # Ranges to skip: nvs + otadata + phy_init (ends at 0x12FFF)
+          SKIP_START = 0xA000
+          SKIP_END   = 0x13000  # exclusive
+
+          if os.path.exists(fj_path):
+              with open(fj_path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              flash_files = data.get("flash_files", {})
+              new_offsets = []
+              for offset_str, rel_path in sorted(flash_files.items()):
+                  off = int(offset_str, 16) if offset_str.lower().startswith("0x") else int(offset_str)
+                  if SKIP_START <= off < SKIP_END:
+                      print(f"[filter] skip 0x{off:05X} -> {rel_path}")
+                      continue
+                  new_offsets.append((off, rel_path))
+              out_lines = []
+              for off, rel_path in new_offsets:
+                  out_lines.append(rel_path)
+                  out_lines.append(f"0x{off:X}")
+              with open(fa_path, "w", encoding="utf-8") as f:
+                  f.write("\n".join(out_lines) + "\n")
+              print(f"[filter] wrote {len(new_offsets)} entries to flash_args")
+          else:
+              # Fallback: parse the 2-line flash_args text format
+              with open(fa_path, "r", encoding="utf-8") as f:
+                  lines = [ln.strip() for ln in f if ln.strip()]
+              new_lines = []
+              i = 0
+              while i < len(lines):
+                  if i + 1 >= len(lines):
+                      new_lines.append(lines[i])
+                      break
+                  path, offset = lines[i], lines[i+1]
+                  off = int(offset, 16) if offset.lower().startswith("0x") else int(offset)
+                  if SKIP_START <= off < SKIP_END:
+                      print(f"[filter] skip 0x{off:05X} -> {path}")
+                      i += 2
+                      continue
+                  new_lines.append(path)
+                  new_lines.append(offset)
+                  i += 2
+              with open(fa_path, "w", encoding="utf-8") as f:
+                  f.write("\n".join(new_lines) + "\n")
+              print(f"[filter] wrote {len(new_lines)//2} entries to flash_args")
+          PYEOF
+
+          echo "=== filtered flash_args ==="
           cat "$BUILD_DIR/flash_args"
+
           # esptool's @flash_args uses paths relative to the build dir, so run from there
           # (mirrors .gitlab/ci/merge_bin.py _merge_bin). IDF 5.5 esptool uses merge_bin (underscore).
           ( cd "$BUILD_DIR" && esptool.py --chip esp32s3 merge_bin -o /tmp/espclaw-n16r8-full.bin @flash_args )
