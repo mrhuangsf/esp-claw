@@ -84,16 +84,16 @@ static void lua_espnow_recv_cb(const esp_now_recv_info_t *recv_info, const uint8
     lua_espnow_enqueue(&event);
 }
 
-static void lua_espnow_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status)
+static void lua_espnow_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_status_t status)
 {
-    if (!mac_addr) {
+    if (!tx_info || !tx_info->des_addr) {
         return;
     }
     lua_espnow_event_t event = {
         .type = LUA_ESPNOW_EVENT_SEND,
         .status = status,
     };
-    memcpy(event.mac, mac_addr, LUA_ESPNOW_MAC_LEN);
+    memcpy(event.mac, tx_info->des_addr, LUA_ESPNOW_MAC_LEN);
     if (status == ESP_NOW_SEND_SUCCESS) {
         atomic_fetch_add(&s_tx_ok, 1);
     } else {
