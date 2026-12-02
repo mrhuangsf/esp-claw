@@ -406,26 +406,21 @@ static esp_err_t ota_download_image(const char *url, bool insecure)
                 esp_http_client_cleanup(client);
                 return ESP_ERR_HTTP_MAX_REDIRECT;
             }
-            char *location = NULL;
-            esp_err_t hdr_err = esp_http_client_get_header(client, "Location", &location);
-            esp_http_client_close(client);  // close current connection before re-using handle
-            if (hdr_err != ESP_OK || location == NULL) {
-                ESP_LOGE(TAG, "HTTP %d but no Location header", s_st.http_status);
+            /* esp_http_client_get_header() only reads *request* headers, so it
+             * can never see the response's Location. The parser stores the
+             * response Location internally; esp_http_client_set_redirection()
+             * is the public API that consumes it and swaps the URL in place.
+             * It must be called before open() (which clears the field). */
+            err = esp_http_client_set_redirection(client);
+            esp_http_client_close(client);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "HTTP %d but no usable Location header", s_st.http_status);
                 snprintf(s_st.error, sizeof(s_st.error), "HTTP %d no Location", s_st.http_status);
                 ota_status_commit();
                 esp_http_client_cleanup(client);
                 return ESP_FAIL;
             }
-            ESP_LOGI(TAG, "redirect #%d (%d) → %s", redirect_count + 1, s_st.http_status, location);
-            err = esp_http_client_set_url(client, location);
-            free(location);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "set redirect url failed: %s", esp_err_to_name(err));
-                snprintf(s_st.error, sizeof(s_st.error), "redirect url: %s", esp_err_to_name(err));
-                ota_status_commit();
-                esp_http_client_cleanup(client);
-                return err;
-            }
+            ESP_LOGI(TAG, "redirect #%d (%d) followed", redirect_count + 1, s_st.http_status);
             redirect_count++;
             continue;
         }
