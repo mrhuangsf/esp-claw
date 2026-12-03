@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "espnow_c.h"
 
 static const char *TAG = "http_espnow_ota";
@@ -33,6 +34,11 @@ static const char *TAG = "http_espnow_ota";
  * We hard-code it here to avoid pulling esp_wifi/esp_now.h into this component. */
 #define ESPNOW_OTA_MAX_PAYLOAD   250
 
+/* 下发后迟迟等不到 ack 就重发：ESP-NOW 单播只保证尽力而为，丢一帧就永远卡住。 */
+#define ESPNOW_OTA_ACK_TIMEOUT_MS  2500
+#define ESPNOW_OTA_MAX_RETRY       3
+#define ESPNOW_OTA_RETRY_PERIOD_US (1000 * 1000)
+
 typedef struct {
     bool used;
     char mac[ESPNOW_OTA_MAC_LEN];
@@ -40,10 +46,13 @@ typedef struct {
     int progress;
     char message[ESPNOW_OTA_MSG_LEN];
     uint32_t updated_ms;
+    char cmd[ESPNOW_OTA_CMD_MAX];
+    uint8_t retries;
 } espnow_ota_dev_t;
 
 static espnow_ota_dev_t s_devices[ESPNOW_OTA_MAX_DEVICES];
 static SemaphoreHandle_t s_lock;
+static esp_timer_handle_t s_retry_timer;
 
 static void format_mac(const uint8_t *m, char *out, size_t out_size)
 {
@@ -116,6 +125,81 @@ static void set_state(const char *mac, const char *state, int progress, const ch
     dev_unlock();
 }
 
+/* 记录这次下发用的命令，供未收到 ack 时重发。 */
+static void set_dispatched(const char *mac, const char *cmd)
+{
+    if (!dev_lock()) {
+        return;
+    }
+    espnow_ota_dev_t *d = find_or_create_locked(mac);
+    if (d) {
+        strlcpy(d->state, "pending", sizeof(d->state));
+        d->progress = 0;
+        strlcpy(d->message, "dispatched", sizeof(d->message));
+        strlcpy(d->cmd, cmd, sizeof(d->cmd));
+        d->retries = 0;
+        d->updated_ms = now_ms();
+    }
+    dev_unlock();
+}
+
+/* 收到 ack/回包即停止重发，但保留命令原文以便后续设备重试用。 */
+static void mark_acked(const char *mac, const char *state, const char *message)
+{
+    if (!dev_lock()) {
+        return;
+    }
+    espnow_ota_dev_t *d = find_or_create_locked(mac);
+    if (d) {
+        strlcpy(d->state, state, sizeof(d->state));
+        strlcpy(d->message, message, sizeof(d->message));
+        d->retries = 0;
+        d->updated_ms = now_ms();
+    }
+    dev_unlock();
+}
+
+/* 每秒扫一遍仍停在 dispatched 的设备，超时未 ack 就重发，重试用尽标 no_response。 */
+static void retry_timer_cb(void *arg)
+{
+    (void)arg;
+    if (!dev_lock()) {
+        return;
+    }
+    uint32_t now = now_ms();
+    for (int i = 0; i < ESPNOW_OTA_MAX_DEVICES; i++) {
+        espnow_ota_dev_t *d = &s_devices[i];
+        if (!d->used || strcmp(d->state, "pending") != 0) {
+            continue;
+        }
+        bool waiting_ack = strcmp(d->message, "dispatched") == 0 ||
+                           strncmp(d->message, "retry ", 6) == 0;
+        if (!waiting_ack || !d->cmd[0]) {
+            continue;
+        }
+        if (now - d->updated_ms < ESPNOW_OTA_ACK_TIMEOUT_MS) {
+            continue;
+        }
+        if (d->retries < ESPNOW_OTA_MAX_RETRY) {
+            if (espnow_send_raw(d->mac, d->cmd, strlen(d->cmd)) == ESP_OK) {
+                d->retries++;
+                snprintf(d->message, sizeof(d->message), "retry %u/%u",
+                         (unsigned)d->retries, (unsigned)ESPNOW_OTA_MAX_RETRY);
+                d->updated_ms = now;
+                ESP_LOGW(TAG, "no ack from %s, resend (%u/%u)", d->mac,
+                         (unsigned)d->retries, (unsigned)ESPNOW_OTA_MAX_RETRY);
+            }
+        } else {
+            strlcpy(d->state, "failed", sizeof(d->state));
+            strlcpy(d->message, "no_response", sizeof(d->message));
+            d->updated_ms = now;
+            ESP_LOGW(TAG, "%s no response after %u retries", d->mac,
+                     (unsigned)ESPNOW_OTA_MAX_RETRY);
+        }
+    }
+    dev_unlock();
+}
+
 /* ---------------- ESP-NOW receive observer ---------------- */
 
 static void espnow_ota_observer(const uint8_t *mac, const uint8_t *data, int len)
@@ -141,12 +225,15 @@ static void espnow_ota_observer(const uint8_t *mac, const uint8_t *data, int len
     const char *body = (len > 3) ? text + 4 : text + 3;   /* past "ota " or "ota" */
 
     if (strcmp(body, "ack") == 0) {
-        set_state(macstr, "pending", 0, "ack");
+        mark_acked(macstr, "pending", "ack");
     } else if (strncmp(body, "progress ", 9) == 0) {
         int pct = atoi(body + 9);
         set_state(macstr, "downloading", pct, "downloading");
     } else if (strcmp(body, "done") == 0) {
         set_state(macstr, "done", 100, "done");
+    } else if (strcmp(body, "fail busy") == 0) {
+        /* 设备已在升级中，命令收到了，别再重发 */
+        mark_acked(macstr, "pending", "busy");
     } else if (strncmp(body, "fail ", 5) == 0) {
         set_state(macstr, "failed", -1, body + 5);
     } else {
@@ -267,7 +354,7 @@ static esp_err_t espnow_ota_dispatch_handler(httpd_req_t *req)
     }
 
     for (int i = 0; i < n; i++) {
-        set_state(targets[i], "pending", 0, "dispatched");
+        set_dispatched(targets[i], cmd);
         esp_err_t err = espnow_send_raw(targets[i], cmd, (size_t)cmd_len);
         cJSON *t = cJSON_CreateObject();
         if (t) {
@@ -341,6 +428,17 @@ esp_err_t http_server_register_espnow_ota_routes(httpd_handle_t server)
 {
     if (!s_lock) {
         s_lock = xSemaphoreCreateMutex();
+    }
+    if (!s_retry_timer) {
+        const esp_timer_create_args_t timer_args = {
+            .callback = retry_timer_cb,
+            .name = "ota_retry",
+        };
+        if (esp_timer_create(&timer_args, &s_retry_timer) == ESP_OK) {
+            esp_timer_start_periodic(s_retry_timer, ESPNOW_OTA_RETRY_PERIOD_US);
+        } else {
+            ESP_LOGE(TAG, "retry timer create failed");
+        }
     }
     espnow_set_recv_observer(espnow_ota_observer);
 
