@@ -202,13 +202,14 @@ static esp_err_t espnow_ota_dispatch_handler(httpd_req_t *req)
     } else if (latest) {
         cmd_len = snprintf(cmd, sizeof(cmd), "ota latest");
     }
-    cJSON_Delete(root);
 
     if (cmd_len <= 0) {
+        cJSON_Delete(root);
         return espnow_ota_send_error(req, "400 Bad Request",
                                      "missing one of: url, tag, latest");
     }
     if (cmd_len > ESPNOW_OTA_MAX_PAYLOAD) {
+        cJSON_Delete(root);
         return espnow_ota_send_error(req, "413 Payload Too Large", "command too long");
     }
 
@@ -243,6 +244,7 @@ static esp_err_t espnow_ota_dispatch_handler(httpd_req_t *req)
             n++;
         }
     }
+    cJSON_Delete(root);
 
     if (n == 0) {
         const char *msg = all
